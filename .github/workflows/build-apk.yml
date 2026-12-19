@@ -51,26 +51,49 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
+      - name: Accept Android SDK licenses (SDK is preinstalled on the runner)
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Build debug APK
-        working-directory: ${{ steps.proj.outputs.dir }}
+      - name: Restore permanent signing key
+        id: sign
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No signing secrets -> debug build"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build APK
+        working-directory: ${{ steps.proj.outputs.dir }}
+        env:
+          KEYSTORE_FILE: ${{ runner.temp }}/release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          TASK=assembleDebug
+          [ "${{ steps.sign.outputs.signed }}" = "true" ] && TASK=assembleRelease
           if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
             chmod +x gradlew
-            ./gradlew --no-daemon assembleDebug --stacktrace
+            ./gradlew --no-daemon $TASK --stacktrace
           else
-            gradle --no-daemon assembleDebug --stacktrace
+            gradle --no-daemon $TASK --stacktrace
           fi
 
       - name: Collect APK
         run: |
           mkdir -p out
-          find "${{ steps.proj.outputs.dir }}" -path '*outputs/apk/debug/*.apk' -exec cp {} out/ \;
+          find "${{ steps.proj.outputs.dir }}" -path '*outputs/apk/*' -name '*.apk' -exec cp {} out/ \;
           ls -la out
 
       - uses: actions/upload-artifact@v4
