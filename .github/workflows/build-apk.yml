@@ -1,1 +1,81 @@
+name: Build APK from ZIP
 
+# Upload (push) only a .zip file. The newest zip is unpacked and built.
+# A new push cancels any older build that is still running.
+on:
+  push:
+    paths:
+      - '**.zip'
+  workflow_dispatch:
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pick the newest zip
+        id: pick
+        run: |
+          zip_file=$(git diff-tree --no-commit-id --name-only -r --diff-filter=AM HEAD | grep -i '\.zip$' | head -n1 || true)
+          if [ -z "$zip_file" ]; then
+            zip_file=$(git ls-files '*.zip' | while read -r f; do echo "$(git log -1 --format=%ct -- "$f") $f"; done | sort -rn | head -n1 | cut -d' ' -f2-)
+          fi
+          [ -n "$zip_file" ] || { echo "No zip found"; exit 1; }
+          echo "Building: $zip_file"
+          echo "zip=$zip_file" >> "$GITHUB_OUTPUT"
+
+      - name: Unzip and locate project
+        id: proj
+        run: |
+          rm -rf "$RUNNER_TEMP/src" && mkdir -p "$RUNNER_TEMP/src"
+          unzip -q "${{ steps.pick.outputs.zip }}" -d "$RUNNER_TEMP/src" -x '__MACOSX/*'
+          settings=$(find "$RUNNER_TEMP/src" -maxdepth 4 \( -name settings.gradle.kts -o -name settings.gradle \) | awk '{print length, $0}' | sort -n | head -n1 | cut -d' ' -f2-)
+          [ -n "$settings" ] || { echo "settings.gradle(.kts) not found in zip"; exit 1; }
+          dir=$(dirname "$settings")
+          echo "Project dir: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x gradlew
+            ./gradlew --no-daemon assembleDebug --stacktrace
+          else
+            gradle --no-daemon assembleDebug --stacktrace
+          fi
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          find "${{ steps.proj.outputs.dir }}" -path '*outputs/apk/debug/*.apk' -exec cp {} out/ \;
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AdvancedBrowser-APK
+          path: out/*.apk
+          if-no-files-found: error
+          retention-days: 30
